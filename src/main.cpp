@@ -53,19 +53,19 @@ static bool waitForPin(int pin, int level) {
 // Read one full 52-bit (13 × 4-bit) SPC frame.
 // Returns true on success, false if a timeout occurred mid-frame.
 static bool readFrame() {
-    digitalWrite(PIN_REQ, HIGH); // assert REQ
+    digitalWrite(PIN_REQ, LOW); // assert REQ (active low)
 
     for (int i = 0; i < 13; i++) {
         byte nybble = 0;
         for (int j = 0; j < 4; j++) {
             // Sample DATA at falling CLK edge
-            if (!waitForPin(PIN_CLK, HIGH))  { digitalWrite(PIN_REQ, LOW); return false; }
-            if (!waitForPin(PIN_CLK, LOW))   { digitalWrite(PIN_REQ, LOW); return false; }
+            if (!waitForPin(PIN_CLK, HIGH))  { digitalWrite(PIN_REQ, HIGH); return false; }
+            if (!waitForPin(PIN_CLK, LOW))   { digitalWrite(PIN_REQ, HIGH); return false; }
             bitWrite(nybble, j, (digitalRead(PIN_DAT) & 0x1));
         }
         // Drop REQ after the first nybble (caliper only needs a brief pulse)
         if (i == 0) {
-            digitalWrite(PIN_REQ, LOW);
+            digitalWrite(PIN_REQ, HIGH); // de-assert REQ
         }
         spcdata[i] = nybble;
     }
@@ -76,7 +76,7 @@ void setup() {
     Serial.begin(115200);
 
     pinMode(PIN_REQ, OUTPUT);
-    digitalWrite(PIN_REQ, LOW);
+    digitalWrite(PIN_REQ, HIGH); // idle high (de-asserted)
     pinMode(PIN_CLK, INPUT_PULLUP);
     pinMode(PIN_DAT, INPUT_PULLUP);
 
