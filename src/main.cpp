@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <esp_timer.h>
+#include <WiFi.h>
+#include <WebServer.h>
 
 // Define this when using a 3V device (e.g. iGaging) that outputs data
 // continuously without a REQ handshake. Removes transistor and voltage
@@ -42,13 +44,78 @@ static constexpr uint64_t BIT_TIMEOUT_US   = 500000; // 50ms per bit edge
 //  5-10  Measurement digits, MSD first
 //  11    Decimal position (digits after decimal point)
 //  12    Units: 0 = mm, nonzero = inch
-byte spcdata[13];
+struct Measurement {
+    float value;
+    int   decimal; // digits after decimal point
+    byte  units;   // 0 = mm, nonzero = inch
+    bool  valid;   // false until first successful frame
+};
+static Measurement       g_measurement = { 0.0f, 0, 0, false };
+static SemaphoreHandle_t g_mutex       = nullptr;
+static WebServer         server(80);
 
-#ifdef HUMAN_READABLE_OUTPUT
-float prev_value = -999999.0f;
-int   prev_decimal = -1;
-byte  prev_units   = 0xFF;
-#endif
+static const char INDEX_HTML[] = R"html(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Caliper</title>
+<style>
+  body {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    background: #1a1a1a;
+    color: #e0e0e0;
+    font-family: monospace;
+  }
+  #value {
+    font-size: 5rem;
+    font-weight: bold;
+    letter-spacing: 0.05em;
+    color: #4fc3f7;
+  }
+  #units {
+    font-size: 2rem;
+    margin-top: 0.5rem;
+    color: #90a4ae;
+  }
+  #status {
+    margin-top: 2rem;
+    font-size: 0.9rem;
+    color: #546e7a;
+  }
+</style>
+</head>
+<body>
+<div id="value">--</div>
+<div id="units">--</div>
+<div id="status">connecting...</div>
+<script>
+async function poll() {
+  try {
+    const r = await fetch('/value');
+    const d = await r.json();
+    if (d.valid) {
+      document.getElementById('value').textContent = d.value.toFixed(d.decimal);
+      document.getElementById('units').textContent = d.units;
+      document.getElementById('status').textContent = 'live';
+    } else {
+      document.getElementById('status').textContent = 'waiting for reading...';
+    }
+  } catch(e) {
+    document.getElementById('status').textContent = 'error: ' + e.message;
+  }
+}
+poll();
+setInterval(poll, 500);
+</script>
+</body>
+</html>
+)html";
 
 // Wait for `pin` to reach `level`. Returns false on timeout (50ms).
 static bool waitForPin(int pin, int level) {
@@ -59,9 +126,9 @@ static bool waitForPin(int pin, int level) {
     return true;
 }
 
-// Read one full 52-bit (13 × 4-bit) SPC frame.
+// Read one full 52-bit (13 × 4-bit) SPC frame into caller-supplied buffer.
 // Returns true on success, false if a timeout occurred mid-frame.
-static bool readFrame() {
+static bool readFrame(byte* spcdata) {
 #ifndef THREE_VOLT_DEVICE
     digitalWrite(PIN_REQ, HIGH); // transistor ON → SPC REQ pulled to GND (asserted)
 #endif
@@ -95,6 +162,95 @@ static bool readFrame() {
     return true;
 }
 
+static void handleRoot() {
+    server.send(200, "text/html", INDEX_HTML);
+}
+
+static void handleValue() {
+    Measurement m;
+    xSemaphoreTake(g_mutex, portMAX_DELAY);
+    m = g_measurement;
+    xSemaphoreGive(g_mutex);
+
+    char buf[128];
+    if (m.valid) {
+        snprintf(buf, sizeof(buf),
+            "{\"valid\":true,\"value\":%.6f,\"decimal\":%d,\"units\":\"%s\"}",
+            m.value, m.decimal, m.units == 0 ? "mm" : "in");
+    } else {
+        snprintf(buf, sizeof(buf), "{\"valid\":false}");
+    }
+    server.send(200, "application/json", buf);
+}
+
+static void spcTask(void*) {
+    byte  spcdata[13];
+    float prev_value   = -999999.0f;
+    int   prev_decimal = -1;
+    byte  prev_units   = 0xFF;
+
+    for (;;) {
+        if (!readFrame(spcdata)) {
+            Serial.println("timeout");
+            continue;
+        }
+
+#ifdef HEX_DATA_OUTPUT
+        for (int i = 0; i < 13; i++) {
+            Serial.print(spcdata[i], HEX);
+        }
+#ifdef HUMAN_READABLE_OUTPUT
+        Serial.print(" ");
+#endif
+#endif // HEX_DATA_OUTPUT
+
+#ifdef HUMAN_READABLE_OUTPUT
+        // Verify preamble
+        if (spcdata[0] != 0xF || spcdata[1] != 0xF ||
+            spcdata[2] != 0xF || spcdata[3] != 0xF) {
+            Serial.println("bad preamble");
+            continue;
+        }
+
+        // Combine measurement digits into integer, then scale by decimal position.
+        // Use integer arithmetic to avoid floating-point rounding in pow().
+        long raw = 0;
+        for (int i = 5; i <= 10; i++) {
+            raw = raw * 10 + spcdata[i];
+        }
+
+        int   decimal = spcdata[11];
+        float value   = (float)raw;
+        long  divisor = 1;
+        for (int d = 0; d < decimal; d++) divisor *= 10;
+        value /= (float)divisor;
+
+        if (spcdata[4] == 0x8) value *= -1.0f;
+
+        byte units = spcdata[12];
+
+        // Update shared measurement under mutex
+        xSemaphoreTake(g_mutex, portMAX_DELAY);
+        g_measurement = { value, decimal, units, true };
+        xSemaphoreGive(g_mutex);
+
+        // Print only when the value or format changes
+        if (value != prev_value || decimal != prev_decimal || units != prev_units) {
+            prev_value   = value;
+            prev_decimal = decimal;
+            prev_units   = units;
+
+            Serial.print(value, decimal);
+            Serial.println(units == 0 ? " mm" : " in");
+        }
+#endif // HUMAN_READABLE_OUTPUT
+
+#ifdef HEX_DATA_OUTPUT
+        Serial.println();
+#endif
+    }
+}
+
 void setup() {
     Serial.begin(115200);
 
@@ -114,70 +270,31 @@ void setup() {
     Serial.println("Mitutoyo SPC Reader — ESP32-S3-Zero");
     Serial.println("Pins: REQ=4  CLK=5  DATA=6");
 
-    // Future: WiFi
-    // #include <WiFi.h>
-    // WiFi.begin(SSID, PASSWORD);
-    // ... send measurements via UDP or MQTT
+    g_mutex = xSemaphoreCreateMutex();
 
-    // Future: BLE
-    // #include <BLEDevice.h>
-    // BLEDevice::init("SPC Caliper");
-    // ... expose measurement as custom GATT characteristic
+    // Connect to WiFi
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.print("Connecting to WiFi");
+    uint32_t wt0 = millis();
+    while (WiFi.status() != WL_CONNECTED && (millis() - wt0) < 10000) {
+        delay(250);
+        Serial.print(".");
+    }
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.print("\nIP: ");
+        Serial.println(WiFi.localIP());
+    } else {
+        Serial.println("\nWiFi connect failed — web server disabled");
+    }
+
+    server.on("/",      handleRoot);
+    server.on("/value", handleValue);
+    server.begin();
+
+    xTaskCreatePinnedToCore(spcTask, "spcTask", 4096, nullptr, 2, nullptr, 0);
 }
 
 void loop() {
-    // Passive listen — no REQ, just wait for the caliper to start clocking
-    if (!readFrame()) {
-        Serial.println("timeout");
-        return;
-    }
-
-#ifdef HEX_DATA_OUTPUT
-    for (int i = 0; i < 13; i++) {
-        Serial.print(spcdata[i], HEX);
-    }
-#ifdef HUMAN_READABLE_OUTPUT
-    Serial.print(" ");
-#endif
-#endif // HEX_DATA_OUTPUT
-
-#ifdef HUMAN_READABLE_OUTPUT
-    // Verify preamble
-    if (spcdata[0] != 0xF || spcdata[1] != 0xF ||
-        spcdata[2] != 0xF || spcdata[3] != 0xF) {
-        Serial.println("bad preamble");
-        return;
-    }
-
-    // Combine measurement digits into integer, then scale by decimal position.
-    // Use integer arithmetic to avoid floating-point rounding in pow().
-    long raw = 0;
-    for (int i = 5; i <= 10; i++) {
-        raw = raw * 10 + spcdata[i];
-    }
-
-    int   decimal = spcdata[11];
-    float value   = (float)raw;
-    long  divisor = 1;
-    for (int d = 0; d < decimal; d++) divisor *= 10;
-    value /= (float)divisor;
-
-    if (spcdata[4] == 0x8) value *= -1.0f;
-
-    byte units = spcdata[12];
-
-    // Print only when the value or format changes
-    if (value != prev_value || decimal != prev_decimal || units != prev_units) {
-        prev_value   = value;
-        prev_decimal = decimal;
-        prev_units   = units;
-
-        Serial.print(value, decimal);
-        Serial.println(units == 0 ? " mm" : " in");
-    }
-#endif // HUMAN_READABLE_OUTPUT
-
-#ifdef HEX_DATA_OUTPUT
-    Serial.println();
-#endif
+    server.handleClient();
+    delay(1);
 }
